@@ -1,0 +1,1543 @@
+//+------------------------------------------------------------------+
+//|                                                  ScalperStar.mq4 |
+//+------------------------------------------------------------------+
+#property copyright "ScalperStar"
+#property version   "3.73"
+#property description "ScalperStar - Buy Stop / Sell Stop scalper with trailing (Mode 1 & Mode 2 reversal), hardened"
+#property strict
+
+const string PFX = "ScalperStar_";
+
+//--- enums (prefixed to avoid name clashes - #17)
+enum ENUM_SS_MODE    { SS_MODE_1 = 1,       // Mode 1 (OCO breakout)
+                       SS_MODE_2 = 2 };     // Mode 2 (reversal chain)
+enum ENUM_SS_LOTMODE { SS_FIXED_LOT = 0,    // Fixed lot
+                       SS_EQUITY_LOT = 1 }; // Equity based lot
+enum ENUM_SS_STATE   { SS_IDLE = 0, SS_PENDING = 1, SS_IN_BUY = 2, SS_IN_SELL = 3 };
+//--- inputs
+input string          InpGroup1 = "=== Strategi ==="; // ---
+input ENUM_SS_MODE    Mode               = SS_MODE_1;     // Mode
+input double          DistancePips       = 10.0;          // Jarak pending dari Bid/Ask (pips)
+input double          SLPips             = 10.0;          // Stop Loss (pips)
+input double          TrailPips          = 10.0;          // Trailing (pips)
+input double          TPPips             = 0.0;           // Take Profit (pips), 0 = tanpa TP
+input int             PointsPerPip       = 0;             // Point per 1 pip, 0 = otomatis (XAU/indeks: isi manual!)
+input bool            SpreadCompensation = true;          // Mode 2: tutup celah dengan market order bila pending tidak terpicu
+input int             Slippage           = 10;            // Slippage (point)
+
+input string          InpGroup2 = "=== Lot & Margin ==="; // ---
+input ENUM_SS_LOTMODE LotMode            = SS_FIXED_LOT;  // Mode lot
+input double          FixedLot           = 0.01;          // Lot dasar
+input double          EquityPerLot       = 1000.0;        // Setiap kelipatan Equity ini lot naik
+input double          LotStep            = 0.01;          // Kenaikan lot
+input double          MaxLot             = 100.0;         // Lot maksimum
+input bool            ReverseLotRecalc   = true;          // Mode 2: hitung ulang lot di tiap reversal
+input int             MagicNumber        = 20260101;      // Magic Number
+
+input string          InpGroup3 = "=== Eksekusi aman ==="; // ---
+input int             StopsBufferPoints  = 3;             // Buffer di atas stops/freeze level (point)
+input double          MinDistSpreadMult  = 3.0;           // Jarak pending minimum = N x spread
+input int             CooldownMs         = 2000;          // Cooldown dasar setelah request gagal (ms)
+input int             ModifyIntervalMs   = 300;           // Jeda minimum antar modify trailing/pending (ms)
+input int             TrailStepPoints    = 5;             // Langkah minimum trailing (point)
+input int             GraceMs            = 1500;          // Tahan cleanup saat 2 posisi muncul (ms)
+input int             HistoryWaitMs      = 3000;          // Tunggu history deal terupdate (ms)
+input int             PendingExpiryMin   = 60;            // Expiry pending (menit), 0 = GTC
+
+input string          InpGroup4 = "=== Info Kondisi Market (v3.72, hanya informasi) ==="; // ---
+input ENUM_TIMEFRAMES CondTF             = PERIOD_M1;     // Timeframe candle yang diukur
+input double          CondMinBodyPips    = 70.0;          // Body candle (open-close) minimum (pips)
+input int             CondCandles        = 5;             // Jumlah candle terakhir yang dicek (termasuk candle berjalan)
+input int             CondMinHits        = 2;             // Minimal jumlah candle yang memenuhi body minimum
+
+//--- snapshot of own positions / pending orders
+struct SSnap
+  {
+   int               nPos;
+   int               ptype;       // OP_BUY / OP_SELL
+   int               pticket;     // NEWEST position ticket
+   double            popen;
+   double            psl;
+   double            ptp;
+   double            pvol;
+   double            floating;
+   int               tBest;       // position with best floating P/L
+   int               nBuyStop;
+   int               nSellStop;
+   int               nOther;
+   int               tBuyStop;
+   int               tSellStop;
+   double            pBuyStop;
+   double            pSellStop;
+   datetime          expBuy;
+   datetime          expSell;
+  };
+
+//--- globals
+int                g_err        = 0;     // error trade terakhir
+bool               g_tester     = false;
+bool               g_panelOn    = true;
+double             g_pip        = 0.0;
+ENUM_SS_STATE      g_state      = SS_IDLE;
+double             g_cycleLot   = 0.0;
+
+// chain (Mode 2)
+bool               g_chain      = false;
+int                g_lastType   = OP_BUY;
+int                g_curTicket  = 0;
+int                g_curType    = OP_BUY;
+int                g_lastPosId  = 0;
+int                g_revCount   = 0;
+double             g_chainLot   = 0.0;
+ulong              g_waitSince  = 0;
+ulong              g_extraSince = 0;
+
+// request throttling
+ulong              g_failUntil    = 0;
+int                g_failCount    = 0;
+ulong              g_modFailUntil = 0;
+ulong              g_lastModMs    = 0;
+bool               g_reqSent      = false;
+ulong              g_delFailUntil = 0;
+int                g_slChecked    = 0;
+string             g_failWhy      = "";    // v3.71: alasan terakhir cooldown (tampil di panel)
+double             g_stopsExtra   = 0.0;   // v3.71: tambahan jarak hasil belajar dari error Invalid stops/price
+bool               g_noExpiry     = false; // v3.71: broker menolak expiry -> pakai GTC
+
+// risk
+datetime           g_day        = 0;
+double             g_dayPL      = 0.0;
+double             g_floating   = 0.0;
+ulong              g_riskMs     = 0;
+
+// misc
+ulong              g_panelMs    = 0;
+bool               g_inLogic    = false;
+ulong              g_warnMs     = 0;
+string             g_lastWarn   = "";
+
+//+------------------------------------------------------------------+
+//| Time helpers (tick-time in tester, so throttles behave the same) |
+//+------------------------------------------------------------------+
+ulong NowMs()
+  {
+   if(g_tester)
+      return((ulong)TimeCurrent() * 1000);  // MT4 tidak punya waktu tick milidetik
+   // GetTickCount 32-bit, tangani rollover (+/- 49 hari)
+   static uint  last = 0;
+   static ulong high = 0;
+   uint t = GetTickCount();
+   if(t < last)
+      high += 4294967296;
+   last = t;
+   return(high + t);
+  }
+
+void Warn(const string txt)
+  {
+   ulong now = NowMs();
+   if(txt == g_lastWarn && now - g_warnMs < 60000)
+      return;
+   g_lastWarn = txt;
+   g_warnMs   = now;
+   Print("ScalperStar: ", txt);
+  }
+
+//+------------------------------------------------------------------+
+//| Helpers                                                          |
+//+------------------------------------------------------------------+
+string ErrText(const int e)
+  {
+   switch(e)
+     {
+      case 2:    return("Common error");
+      case 4:    return("Server busy");
+      case 6:    return("No connection");
+      case 8:    return("Too frequent requests");
+      case 129:  return("Invalid price");
+      case 130:  return("Invalid stops");
+      case 131:  return("Invalid volume");
+      case 132:  return("Market closed");
+      case 133:  return("Trade disabled");
+      case 134:  return("Not enough money");
+      case 135:  return("Price changed");
+      case 136:  return("Off quotes");
+      case 138:  return("Requote");
+      case 141:  return("Too many requests");
+      case 145:  return("Modify denied (freeze)");
+      case 146:  return("Trade context busy");
+      case 147:  return("Expiration denied");
+      case 148:  return("Too many orders");
+      case 4109: return("Trade not allowed");
+      case 4110: return("Longs not allowed");
+      case 4111: return("Shorts not allowed");
+     }
+   return("Error " + IntegerToString(e));
+  }
+
+bool Cooling()
+  {
+   return(NowMs() < g_failUntil);
+  }
+
+void Cool(const ulong ms)
+  {
+   ulong u = NowMs() + ms;
+   if(u > g_failUntil)
+      g_failUntil = u;
+  }
+
+// v3.71: cooldown + alasan yang jelas (tampil di panel dan di log)
+void CoolWhy(const ulong ms, const string why)
+  {
+   g_failWhy = why;
+   Cool(ms);
+   Warn(why);
+  }
+
+// failure of an order/close request -> cooldown with back-off (#3)
+// failure of an order/close request -> cooldown with back-off (#3)
+void OnFail(const string ctx)
+  {
+   int rc = g_err;
+   g_failCount++;
+   g_failWhy = StringFormat("%s %d %s", ctx, rc, ErrText(rc));
+   // v3.71: jarak ditolak broker -> naikkan jarak minimum secara bertahap
+   if(rc == 129 || rc == 130)
+     {
+      double inc = MathMax(g_stopsExtra * 0.5, 50.0 * _Point);
+      g_stopsExtra = MathMin(g_stopsExtra + inc, 5000.0 * _Point);
+      Print(StringFormat("ScalperStar: jarak minimum ditambah %s (total extra %s)",
+                         DoubleToString(inc, _Digits), DoubleToString(g_stopsExtra, _Digits)));
+     }
+   ulong cd = (ulong)(MathMax(CooldownMs, 200) * MathMin(g_failCount, 5));
+   if(rc == 64 || rc == 65 || rc == 132 || rc == 133 || rc == 134 || rc == 148 ||
+      rc == 149 || rc == 150 || rc == 4109 || rc == 4110 || rc == 4111)
+     {
+      if(cd < 30000)
+         cd = 30000;
+     }
+   else
+      if((rc == 8 || rc == 141) && cd < 5000)
+         cd = 5000;
+   Cool(cd);
+   Print(StringFormat("ScalperStar: %s failed err=%d (%s), cooldown %I64u ms", ctx, rc, ErrText(rc), cd));
+  }
+
+void ModFail()
+  {
+   ulong cd = (g_err == 145 || g_err == 141 || g_err == 8) ? 3000 : 1000;
+   g_modFailUntil = NowMs() + cd;
+   Warn(StringFormat("modify failed err=%d (%s)", g_err, ErrText(g_err)));
+  }
+
+bool ModDue()
+  {
+   ulong now = NowMs();
+   if(now < g_modFailUntil)
+      return(false);
+   if(g_tester)
+      return(true); // waktu tester hanya resolusi detik
+   return(now - g_lastModMs >= (ulong)MathMax(ModifyIntervalMs, 0));
+  }
+
+// minimum distance: max(stops, freeze) + buffer (#5)
+double StopsDist()
+  {
+   double mx = MathMax(MarketInfo(_Symbol, MODE_STOPLEVEL), MarketInfo(_Symbol, MODE_FREEZELEVEL));
+   return((mx + MathMax(StopsBufferPoints, 1)) * _Point + g_stopsExtra);
+  }
+
+double FreezeDist()
+  {
+   return(MarketInfo(_Symbol, MODE_FREEZELEVEL) * _Point);
+  }
+
+double NormLot(double lot)
+  {
+   double step = MarketInfo(_Symbol, MODE_LOTSTEP);
+   double vmin = MarketInfo(_Symbol, MODE_MINLOT);
+   double vmax = MarketInfo(_Symbol, MODE_MAXLOT);
+   if(step <= 0.0)
+      step = 0.01;
+   double cap = vmax;
+   if(MaxLot > 0.0 && MaxLot < cap)
+      cap = MaxLot;
+   if(lot > cap)
+      lot = cap;
+   lot = MathFloor(lot / step + 1e-8) * step;
+   if(lot < vmin)
+      lot = vmin;
+   return(NormalizeDouble(lot, 8));
+  }
+
+double CalcLot()
+  {
+   double lot = FixedLot;
+   if(LotMode == SS_EQUITY_LOT && EquityPerLot > 0.0)
+     {
+      double eq   = AccountInfoDouble(ACCOUNT_EQUITY);
+      double mult = MathFloor(eq / EquityPerLot - 1.0);
+      if(mult > 0.0)
+         lot = FixedLot + mult * LotStep;
+     }
+   return(NormLot(lot));
+  }
+
+// lot reduced to what margin allows; 0 = cannot trade (#4)
+// sides: how many such positions could be open at the same time
+double FitLot(const double lotWanted, const int sides)
+  {
+   double want = NormLot(lotWanted);
+   double mpl  = MarketInfo(_Symbol, MODE_MARGINREQUIRED); // margin per 1 lot
+   if(mpl <= 0.0)
+      return(want);
+   double room = AccountFreeMargin();
+   if(room <= 0.0)
+      return(0.0);
+   double maxLot = room / (mpl * (double)MathMax(sides, 1));
+   double lot    = MathMin(want, maxLot);
+   double step   = MarketInfo(_Symbol, MODE_LOTSTEP);
+   double vmin   = MarketInfo(_Symbol, MODE_MINLOT);
+   if(step <= 0.0)
+      step = 0.01;
+   lot = MathFloor(lot / step + 1e-8) * step;
+   if(lot < vmin - 1e-12)
+      return(0.0);
+   if(lot < want - 1e-12)
+      Warn(StringFormat("lot reduced %.2f -> %.2f by margin limit", want, lot));
+   return(NormalizeDouble(lot, 8));
+  }
+
+// v3.72: kondisi market untuk info panel (TIDAK mempengaruhi trading)
+// hits = jumlah candle dengan body >= CondMinBodyPips, cnt = candle terbaca, maxBody = body terbesar (pips)
+bool MarketVolatile(int &hits, int &cnt, double &maxBody)
+  {
+   hits = 0;
+   cnt = 0;
+   maxBody = 0.0;
+   if(g_pip <= 0.0)
+      return(false);
+   MqlRates r[];
+   ArraySetAsSeries(r, true);
+   int want = (int)MathMax(CondCandles, 1);
+   int n = CopyRates(_Symbol, CondTF, 0, want, r);
+   if(n <= 0)
+      return(false);
+   cnt = n;
+   for(int i = 0; i < n; i++)
+     {
+      double body = MathAbs(r[i].close - r[i].open) / g_pip;
+      if(body > maxBody)
+         maxBody = body;
+      if(body >= CondMinBodyPips)
+         hits++;
+     }
+   return(hits >= (int)MathMax(CondMinHits, 1));
+  }
+
+// trading permissions (#4)
+bool CanTradeNow(string &why)
+  {
+   if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED))
+     { why = "AutoTrading terminal OFF"; return(false); }
+   if(!MQLInfoInteger(MQL_TRADE_ALLOWED))
+     { why = "EA trading not allowed"; return(false); }
+   if(!AccountInfoInteger(ACCOUNT_TRADE_ALLOWED))
+     { why = "Account trading disabled"; return(false); }
+   if(!AccountInfoInteger(ACCOUNT_TRADE_EXPERT))
+     { why = "Experts disabled for account"; return(false); }
+   if(MarketInfo(_Symbol, MODE_TRADEALLOWED) <= 0)
+     { why = "Symbol trading not allowed"; return(false); }
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   if(ask <= 0.0 || bid <= 0.0 || ask < bid)
+     { why = "Invalid quotes"; return(false); }
+   why = "";
+   return(true);
+  }
+
+// effective distances; warns when inputs are below broker minimum (#6)
+bool GetDist(double &d, double &sd, double &tr, double &tp)
+  {
+   double ask  = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bid  = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double minD = StopsDist();
+   double spr  = (ask > bid) ? (ask - bid) : 0.0;
+   double minDist = MathMax(minD, MinDistSpreadMult * spr);
+
+   d  = DistancePips * g_pip;
+   sd = SLPips * g_pip;
+   tr = TrailPips * g_pip;
+   tp = TPPips * g_pip;
+
+   string w = "";
+   if(d < minDist)
+      w += StringFormat(" Distance %.1f<%.1f pip;", DistancePips, minDist / g_pip);
+   if(sd < minD)
+      w += StringFormat(" SL %.1f<%.1f pip;", SLPips, minD / g_pip);
+   if(tr < minD)
+      w += StringFormat(" Trail %.1f<%.1f pip;", TrailPips, minD / g_pip);
+   if(tp > 0.0 && tp < minD)
+      w += StringFormat(" TP %.1f<%.1f pip;", TPPips, minD / g_pip);
+
+   if(w != "")
+     {
+      Warn("input below broker minimum, raised automatically:" + w);
+     }
+   d  = MathMax(d, minDist);
+   sd = MathMax(sd, minD);
+   tr = MathMax(tr, minD);
+   if(tp > 0.0)
+      tp = MathMax(tp, minD);
+   return(true);
+  }
+
+string ParamWarn()
+  {
+   double ask  = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bid  = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double minD = StopsDist();
+   double spr  = (ask > bid) ? (ask - bid) : 0.0;
+   double minDist = MathMax(minD, MinDistSpreadMult * spr);
+   string w = "";
+   if(DistancePips * g_pip < minDist)
+      w += "Dist<min ";
+   if(SLPips * g_pip < minD)
+      w += "SL<min ";
+   if(TrailPips * g_pip < minD)
+      w += "Trail<min ";
+   if(Mode == SS_MODE_2 && !SpreadCompensation)
+      w += "NoComp ";
+   return(w);
+  }
+
+// pending expiry (#10), 0 = GTC. MT4 umumnya menolak expiry di bawah +/- 10 menit
+datetime GetExpiry()
+  {
+   if(PendingExpiryMin <= 0 || g_noExpiry)
+      return(0);
+   return(TimeCurrent() + (int)MathMax(PendingExpiryMin, 11) * 60);
+  }
+
+
+
+//+------------------------------------------------------------------+
+//| Daily P/L tracking (display only, no trading limit)              |
+//+------------------------------------------------------------------+
+// daily P/L (realized by this symbol+magic + floating), informational only
+void UpdateRisk()
+  {
+   ulong now = NowMs();
+   if(g_riskMs != 0 && now - g_riskMs < 1000)
+      return;
+   g_riskMs = now;
+
+   datetime t = TimeCurrent();
+   MqlDateTime dt;
+   TimeToStruct(t, dt);
+   dt.hour = 0;
+   dt.min  = 0;
+   dt.sec  = 0;
+   datetime day0 = StructToTime(dt);
+   if(day0 != g_day)
+      g_day = day0;
+
+   double realized = 0.0;
+   for(int i = OrdersHistoryTotal() - 1; i >= 0; i--)
+     {
+      if(!OrderSelect(i, SELECT_BY_POS, MODE_HISTORY))
+         continue;
+      if(OrderSymbol() != _Symbol || OrderMagicNumber() != MagicNumber || OrderType() > OP_SELL)
+         continue;
+      if(OrderCloseTime() < day0)
+         continue;
+      realized += OrderProfit() + OrderSwap() + OrderCommission();
+     }
+   g_dayPL = realized + g_floating;
+  }
+
+//+------------------------------------------------------------------+
+//| Scan positions and pending orders (symbol + magic)               |
+//+------------------------------------------------------------------+
+void Scan(SSnap &s)
+  {
+   s.nPos = 0;
+   s.ptype = OP_BUY;
+   s.pticket = 0;
+   s.popen = 0.0;
+   s.psl = 0.0;
+   s.ptp = 0.0;
+   s.pvol = 0.0;
+   s.floating = 0.0;
+   s.tBest = 0;
+   s.nBuyStop = 0;
+   s.nSellStop = 0;
+   s.nOther = 0;
+   s.tBuyStop = 0;
+   s.tSellStop = 0;
+   s.pBuyStop = 0.0;
+   s.pSellStop = 0.0;
+   s.expBuy = 0;
+   s.expSell = 0;
+
+   double bestP = -DBL_MAX;
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+     {
+      if(!OrderSelect(i, SELECT_BY_POS, MODE_TRADES))
+         continue;
+      if(OrderSymbol() != _Symbol || OrderMagicNumber() != MagicNumber)
+         continue;
+      int t  = OrderTicket();
+      int ot = OrderType();
+      if(ot == OP_BUY || ot == OP_SELL)
+        {
+         double pr = OrderProfit() + OrderSwap();
+         s.floating += pr;
+         s.nPos++;
+         if(pr > bestP)
+           {
+            bestP = pr;
+            s.tBest = t;
+           }
+         if(t > s.pticket)   // newest position
+           {
+            s.pticket = t;
+            s.ptype = ot;
+            s.popen = OrderOpenPrice();
+            s.psl   = OrderStopLoss();
+            s.ptp   = OrderTakeProfit();
+            s.pvol  = OrderLots();
+           }
+        }
+      else
+         if(ot == OP_BUYSTOP)
+           {
+            s.nBuyStop++;
+            s.tBuyStop = t;
+            s.pBuyStop = OrderOpenPrice();
+            s.expBuy   = OrderExpiration();
+           }
+         else
+            if(ot == OP_SELLSTOP)
+              {
+               s.nSellStop++;
+               s.tSellStop = t;
+               s.pSellStop = OrderOpenPrice();
+               s.expSell   = OrderExpiration();
+              }
+            else
+               s.nOther++;
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| Trade operations                                                 |
+//+------------------------------------------------------------------+
+// kumpulkan ticket milik EA (pendings = true: pending, false: posisi)
+int Collect(int &list[], const bool pendings)
+  {
+   int n = 0;
+   ArrayResize(list, 0);
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+     {
+      if(!OrderSelect(i, SELECT_BY_POS, MODE_TRADES))
+         continue;
+      if(OrderSymbol() != _Symbol || OrderMagicNumber() != MagicNumber)
+         continue;
+      if((OrderType() > OP_SELL) != pendings)
+         continue;
+      ArrayResize(list, n + 1);
+      list[n++] = OrderTicket();
+     }
+   return(n);
+  }
+
+bool IsPending(const int ticket)
+  {
+   return(OrderSelect(ticket, SELECT_BY_TICKET) && OrderCloseTime() == 0 && OrderType() > OP_SELL);
+  }
+
+bool IsOpenPos(const int ticket)
+  {
+   return(OrderSelect(ticket, SELECT_BY_TICKET) && OrderCloseTime() == 0 && OrderType() <= OP_SELL);
+  }
+
+bool DeleteOrder(const int ticket)
+  {
+   for(int a = 0; a < 3; a++)
+     {
+      if(!IsPending(ticket))
+         return(true); // already gone (triggered or deleted)
+      ResetLastError();
+      if(OrderDelete(ticket))
+         return(true);
+      g_err = GetLastError();
+     }
+   return(!IsPending(ticket));
+  }
+
+bool DeleteAllPendings()
+  {
+   ulong now = NowMs();
+   if(now < g_delFailUntil)
+      return(false);
+   bool ok = true;
+   int list[];
+   int n = Collect(list, true);
+   for(int i = 0; i < n; i++)
+      if(!DeleteOrder(list[i]))
+         ok = false;
+   if(!ok)
+     {
+      g_delFailUntil = now + 1000;
+      Warn(StringFormat("delete pending failed err=%d (%s)", g_err, ErrText(g_err)));
+     }
+   return(ok);
+  }
+
+bool ClosePos(const int ticket)
+  {
+   if(!IsOpenPos(ticket))
+      return(true);
+   RefreshRates();
+   double price = (OrderType() == OP_BUY) ? Bid : Ask;
+   ResetLastError();
+   if(OrderClose(ticket, OrderLots(), price, (int)MathMax(Slippage, 0)))
+      return(true);
+   g_err = GetLastError();
+   if(!IsOpenPos(ticket))
+      return(true);
+   OnFail("OrderClose");
+   return(false);
+  }
+
+// close all own positions except 'keep' (keep = 0 -> close all)
+void CloseAllExcept(const int keep)
+  {
+   int list[];
+   int n = Collect(list, false);
+   for(int i = 0; i < n; i++)
+     {
+      if(list[i] == keep)
+         continue;
+      if(!ClosePos(list[i]))
+         break; // failure -> cooldown, do not spam
+     }
+  }
+
+// #1: two positions at once. Wait GraceMs (SL may close the old one), then
+// Mode 2 keeps the NEWEST position (reversal chain survives), Mode 1 keeps the best.
+void HandleExtras(const SSnap &s)
+  {
+   ulong now = NowMs();
+   if(g_extraSince == 0)
+     {
+      g_extraSince = now;
+      Print(StringFormat("ScalperStar: %d positions detected, waiting %d ms before cleanup", s.nPos, GraceMs));
+     }
+   if(now - g_extraSince < (ulong)MathMax(GraceMs, 0))
+      return;
+   if(Cooling())
+      return;
+   int keep = (Mode == SS_MODE_2) ? s.pticket : s.tBest;
+   CloseAllExcept(keep);
+   if(s.nBuyStop + s.nSellStop + s.nOther > 0)
+      DeleteAllPendings();
+  }
+
+bool PlaceStop(const int type, const double price, const double sl, const double tp, const double lot,
+               const bool report = true)
+  {
+   datetime ex = GetExpiry();
+   for(int a = 0; a < 2; a++)
+     {
+      ResetLastError();
+      int tk = OrderSend(_Symbol, type, lot, price, (int)MathMax(Slippage, 0), sl, tp, "ScalperStar", MagicNumber, ex);
+      if(tk > 0)
+        {
+         g_failCount = 0;
+         // v3.73: jarak tambahan hasil belajar meluruh saat order berhasil (tidak permanen)
+         if(g_stopsExtra > 0.0)
+           {
+            g_stopsExtra *= 0.5;
+            if(g_stopsExtra < 10.0 * _Point)
+               g_stopsExtra = 0.0;
+           }
+         return(true);
+        }
+      g_err = GetLastError();
+      // v3.71: broker menolak expiry -> ulangi dengan GTC
+      if(g_err == 147 && ex > 0)
+        {
+         g_noExpiry = true;
+         ex = 0;
+         continue;
+        }
+      break;
+     }
+   if(report)
+      OnFail(type == OP_BUYSTOP ? "BuyStop" : "SellStop");
+   return(false);
+  }
+
+// v3.73: pasang Buy Stop / Sell Stop dengan harga SEGAR saat kirim.
+//  - Buy Stop  : dihitung dari ASK (ter-trigger Ask, posisi Buy terbuka di Ask)
+//  - Sell Stop : dihitung dari BID (ter-trigger Bid, posisi Sell terbuka di Bid)
+// Jika ditolak karena harga/jarak (spread melebar, quote bergeser), coba lagi s/d 3x
+// dengan quote baru dan jarak ekstra = n x spread, tanpa cooldown di percobaan antara.
+// anchor > 0 : harga dipatok ke anchor (Mode 2: opposite di level SL posisi), hanya digeser
+//              bila terlalu dekat ke pasar. anchor = 0 : harga = Ask/Bid +/- dist.
+bool PlaceStopSafe(const bool buy, const double dist, const double anchor,
+                   const double sd, const double tpd, const double lot)
+  {
+   double tick = MarketInfo(_Symbol, MODE_TICKSIZE);
+   if(tick <= 0.0)
+      tick = _Point;
+   for(int a = 0; a < 3; a++)
+     {
+      double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+      double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+      if(ask <= 0.0 || bid <= 0.0 || ask < bid)
+        {
+         CoolWhy(2000, "Invalid quotes");
+         return(false);
+        }
+      double spr    = ask - bid;
+      double minReq = StopsDist();
+      if(anchor <= 0.0)
+         minReq = MathMax(minReq, MinDistSpreadMult * spr);
+      minReq += (double)a * MathMax(spr, 10.0 * _Point);
+
+      double price;
+      if(buy)
+        {
+         price = (anchor > 0.0) ? anchor : ask + dist;
+         price = MathMax(price, ask + minReq);
+         price = MathCeil(price / tick - 1e-8) * tick;
+        }
+      else
+        {
+         price = (anchor > 0.0) ? anchor : bid - dist;
+         price = MathMin(price, bid - minReq);
+         price = MathFloor(price / tick + 1e-8) * tick;
+        }
+      price = NormalizeDouble(price, _Digits);
+      double sl = NormalizeDouble(MathRound((buy ? price - sd : price + sd) / tick) * tick, _Digits);
+      double tp = 0.0;
+      if(tpd > 0.0)
+         tp = NormalizeDouble(MathRound((buy ? price + tpd : price - tpd) / tick) * tick, _Digits);
+
+      if(PlaceStop(buy ? OP_BUYSTOP : OP_SELLSTOP, price, sl, tp, lot, false))
+         return(true);
+
+      bool retry = (g_err == 129 || g_err == 130 || g_err == 135 || g_err == 136 || g_err == 138);
+      if(!retry)
+         break;
+     }
+   OnFail(buy ? "BuyStop" : "SellStop");
+   return(false);
+  }
+
+// akun ECN/Market Execution bisa menolak SL/TP saat open (error 130):
+// kirim tanpa SL/TP, lalu FixInitialSL() memasangnya
+bool SendMarket(const bool buy, const double lot, const double sl, const double tp)
+  {
+   double s1 = sl, t1 = tp;
+   for(int a = 0; a < 2; a++)
+     {
+      RefreshRates();
+      ResetLastError();
+      int tk = OrderSend(_Symbol, buy ? OP_BUY : OP_SELL, lot, buy ? Ask : Bid,
+                         (int)MathMax(Slippage, 0), s1, t1, "ScalperStar", MagicNumber, 0);
+      if(tk > 0)
+        {
+         g_failCount = 0;
+         return(true);
+        }
+      g_err = GetLastError();
+      if(g_err != 130)
+         break;
+      s1 = 0.0;
+      t1 = 0.0;
+     }
+   OnFail(buy ? "Buy(market)" : "Sell(market)");
+   return(false);
+  }
+
+bool ModifySL(const int ticket, const double sl, const double tp)
+  {
+   g_reqSent = true;
+   if(!IsOpenPos(ticket))
+      return(false);
+   ResetLastError();
+   if(OrderModify(ticket, OrderOpenPrice(), sl, tp, 0))
+      return(true);
+   g_err = GetLastError();
+   if(g_err == 1) // tidak ada perubahan
+      return(true);
+   ModFail();
+   return(false);
+  }
+
+//--- start a new cycle: Buy Stop + Sell Stop
+bool StartCycle()
+  {
+   // v3.73: tidak ada filter spread - entry dibuka di spread berapapun
+   string why;
+   if(!CanTradeNow(why))
+     {
+      CoolWhy(5000, why);
+      return(false);
+     }
+   double d, sd, tr, tp;
+   if(!GetDist(d, sd, tr, tp))
+     {
+      CoolWhy(5000, "Jarak order tidak valid");
+      return(false);
+     }
+   double lot = FitLot(CalcLot(), 2);
+   if(lot <= 0.0)
+     {
+      CoolWhy(5000, "Margin/volume tidak cukup");
+      return(false);
+     }
+   g_cycleLot = lot;
+
+   if(!PlaceStopSafe(true, d, 0.0, sd, tp, lot))
+      return(false);
+   if(!PlaceStopSafe(false, d, 0.0, sd, tp, lot))
+     {
+      DeleteAllPendings(); // never leave a lone side (#3); cooldown already set
+      return(false);
+     }
+   return(true);
+  }
+
+// #15: SL/TP measured from the real fill price, not from the pending price
+void FixInitialSL(const SSnap &s)
+  {
+   if(s.nPos != 1 || s.pticket == 0)
+      return;
+   if(s.pticket == g_slChecked && s.psl > 0.0)
+      return;
+   if(NowMs() < g_modFailUntil)
+      return;
+   double minD = StopsDist();
+   double d, sd, tr, tp;
+   if(!GetDist(d, sd, tr, tp))
+      return;
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   bool isBuy = (s.ptype == OP_BUY);
+
+   double wantSL, wantTP = s.ptp;
+   if(isBuy)
+     {
+      wantSL = NormalizeDouble(s.popen - sd, _Digits);
+      double lim = NormalizeDouble(bid - minD, _Digits);
+      if(wantSL > lim)
+         wantSL = lim;
+      if(tp > 0.0)
+         wantTP = NormalizeDouble(s.popen + tp, _Digits);
+     }
+   else
+     {
+      wantSL = NormalizeDouble(s.popen + sd, _Digits);
+      double lim = NormalizeDouble(ask + minD, _Digits);
+      if(wantSL < lim)
+         wantSL = lim;
+      if(tp > 0.0)
+         wantTP = NormalizeDouble(s.popen - tp, _Digits);
+     }
+   // only tighten (never loosen a trailed SL)
+   bool needSL = (s.psl <= 0.0) ||
+                 (isBuy ? (s.psl < wantSL - _Point * 1.5) : (s.psl > wantSL + _Point * 1.5));
+   bool needTP = (tp > 0.0) && (s.ptp <= 0.0 || MathAbs(s.ptp - wantTP) > _Point * 1.5);
+   if(!needSL && !needTP)
+     {
+      g_slChecked = s.pticket;
+      return;
+     }
+   if(ModifySL(s.pticket, needSL ? wantSL : s.psl, needTP ? wantTP : s.ptp))
+      g_slChecked = s.pticket;
+  }
+
+//--- one-direction trailing of the open position
+// profitFirst = true (Mode 1): trailing starts only when the position is in
+// profit by at least the trail distance (Bid for Buy, Ask for Sell). At that
+// moment bid - trail == open price, so the SL lands exactly on break-even and
+// then follows the price. Before that the initial SL stays untouched.
+void ManageTrail(const SSnap &s, const bool profitFirst = false)
+  {
+   double d, sd, trail, tp;
+   if(!GetDist(d, sd, trail, tp))
+      return;
+   double frz  = FreezeDist();
+   double bid  = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask  = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double step = (double)MathMax(TrailStepPoints, 1) * _Point;
+
+   if(s.ptype == OP_BUY)
+     {
+      if(profitFirst && (bid - s.popen) < trail - _Point * 0.5)
+         return;
+      if(frz > 0.0 && s.psl > 0.0 && (bid - s.psl) <= frz)
+         return;
+      double nsl = NormalizeDouble(bid - trail, _Digits);
+      if(nsl >= bid)
+         return;
+      if(s.psl > 0.0 && (nsl - s.psl) < step)
+         return;
+      ModifySL(s.pticket, nsl, s.ptp);
+     }
+   else
+     {
+      if(profitFirst && (s.popen - ask) < trail - _Point * 0.5)
+         return;
+      if(frz > 0.0 && s.psl > 0.0 && (s.psl - ask) <= frz)
+         return;
+      double nsl = NormalizeDouble(ask + trail, _Digits);
+      if(nsl <= ask)
+         return;
+      if(s.psl > 0.0 && (s.psl - nsl) < step)
+         return;
+      ModifySL(s.pticket, nsl, s.ptp);
+     }
+  }
+
+//+------------------------------------------------------------------+
+//| MODE 1                                                           |
+//+------------------------------------------------------------------+
+void RunMode1(const SSnap &s)
+  {
+   if(s.nPos > 1)
+     {
+      HandleExtras(s);
+      return;
+     }
+   if(s.nPos == 1)
+     {
+      // fast delete of opposite pending
+      if(s.nBuyStop + s.nSellStop + s.nOther > 0)
+         DeleteAllPendings();
+      g_reqSent = false;
+      FixInitialSL(s);
+      if(!g_reqSent && ModDue())
+         ManageTrail(s, true); // v3.70: trail only after profit >= TrailPips
+      if(g_reqSent)
+         g_lastModMs = NowMs();
+      return;
+     }
+   // no position
+   int np = s.nBuyStop + s.nSellStop + s.nOther;
+   if(s.nBuyStop == 1 && s.nSellStop == 1 && s.nOther == 0)
+      return; // PENDING
+   if(np > 0)
+     {
+      DeleteAllPendings(); // abnormal -> restart
+      return;
+     }
+   if(Cooling())
+      return;
+   StartCycle();
+  }
+
+//+------------------------------------------------------------------+
+//| MODE 2                                                           |
+//+------------------------------------------------------------------+
+// 1 = last chain position closed by SL, 0 = closed by something else,
+// -1 = history not updated yet (#7)
+// MT4 tidak punya DEAL_REASON: dideteksi dari komentar [sl] atau harga tutup
+int LastCloseResult()
+  {
+   if(g_lastPosId == 0)
+      return(-1);
+   if(!OrderSelect(g_lastPosId, SELECT_BY_TICKET) || OrderCloseTime() == 0)
+      return(-1);
+   string c = OrderComment();
+   if(StringFind(c, "[sl]") >= 0)
+      return(1);
+   if(StringFind(c, "[tp]") >= 0)
+      return(0);
+   double sl = OrderStopLoss();
+   if(sl <= 0.0)
+      return(0);
+   double tol = 2.0 * _Point;
+   if(OrderType() == OP_BUY)
+      return(OrderClosePrice() <= sl + tol ? 1 : 0);
+   return(OrderClosePrice() >= sl - tol ? 1 : 0);
+  }
+
+void ResetChain()
+  {
+   g_chain     = false;
+   g_revCount  = 0;
+   g_curTicket = 0;
+   g_lastPosId = 0;
+   g_waitSince = 0;
+  }
+
+// keep the opposite pending glued to the position SL
+void SyncOpposite(const SSnap &s, const bool allowMod)
+  {
+   bool isBuy = (s.ptype == OP_BUY);
+   int  nOpp  = isBuy ? s.nSellStop : s.nBuyStop;
+   int  nBad  = isBuy ? (s.nBuyStop + s.nOther) : (s.nSellStop + s.nOther);
+
+   if(nBad > 0 || nOpp > 1)
+     {
+      DeleteAllPendings(); // abnormal -> clean, re-place next tick
+      return;
+     }
+   if(s.psl <= 0.0)
+      return;
+
+   double d, sd, tr, tpd;
+   if(!GetDist(d, sd, tr, tpd))
+      return;
+   double minD = StopsDist();
+   double bid  = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask  = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+
+   // Position SL and the opposite stop share the same price basis
+   // (Buy SL & Sell Stop -> Bid, Sell SL & Buy Stop -> Ask) => exact SL price.
+   // Price is ALWAYS clamped to a valid distance (#11), otherwise the order is rejected.
+   double P = NormalizeDouble(s.psl, _Digits);
+   bool clamped = false;
+   if(isBuy)
+     {
+      double lim = NormalizeDouble(bid - minD, _Digits);
+      if(P > lim)
+        {
+         P = lim;
+         clamped = true;
+        }
+     }
+   else
+     {
+      double lim = NormalizeDouble(ask + minD, _Digits);
+      if(P < lim)
+        {
+         P = lim;
+         clamped = true;
+        }
+     }
+
+   if(nOpp == 0)
+     {
+      if(Cooling())
+         return;
+      string why;
+      if(!CanTradeNow(why))
+        {
+         CoolWhy(5000, why);
+         return;
+        }
+      double want = ReverseLotRecalc ? CalcLot() : s.pvol; // #12
+      double lot  = FitLot(want, 1);
+      if(lot <= 0.0)
+        {
+         CoolWhy(5000, "Margin/volume tidak cukup");
+         return;
+        }
+      g_chainLot = lot;
+      PlaceStopSafe(!isBuy, 0.0, P, sd, tpd, lot);
+      return;
+     }
+
+   int    tk     = isBuy ? s.tSellStop : s.tBuyStop;
+   double cur    = isBuy ? s.pSellStop : s.pBuyStop;
+   datetime cexp = isBuy ? s.expSell : s.expBuy;
+
+   // expiry refresh before the pending times out
+   datetime ex = GetExpiry();
+   bool refresh = (ex > 0 && cexp > 0 &&
+                   (long)(cexp - TimeCurrent()) < (long)(PendingExpiryMin * 60) / 3);
+
+   bool skip = false;
+   if(MathAbs(cur - s.psl) < _Point * 0.9)
+      skip = true; // already exactly at SL
+   else
+      if(clamped && isBuy && P <= cur + _Point * 0.9)
+         skip = true;
+      else
+         if(clamped && !isBuy && P >= cur - _Point * 0.9)
+            skip = true;
+         else
+            if(MathAbs(cur - P) < _Point * 0.9)
+               skip = true;
+   if(skip && !refresh)
+      return;
+   if(!allowMod)
+      return;
+   if(NowMs() < g_modFailUntil)
+      return;
+
+   // pending too close to market = frozen
+   double frz = FreezeDist();
+   if(frz > 0.0)
+     {
+      if(isBuy && (bid - cur) <= frz)
+         return;
+      if(!isBuy && (cur - ask) <= frz)
+         return;
+     }
+
+   double newP   = skip ? cur : P;
+   double pendSL = isBuy ? NormalizeDouble(newP + sd, _Digits) : NormalizeDouble(newP - sd, _Digits);
+   double pendTP = 0.0;
+   if(tpd > 0.0)
+      pendTP = isBuy ? NormalizeDouble(newP - tpd, _Digits) : NormalizeDouble(newP + tpd, _Digits);
+
+   g_reqSent = true;
+   ResetLastError();
+   if(!OrderModify(tk, newP, pendSL, pendTP, ex))
+     {
+      g_err = GetLastError();
+      if(g_err == 147)
+         g_noExpiry = true;
+      if(g_err != 1)
+         ModFail();
+     }
+  }
+
+// SL was hit but the opposite pending did not trigger: open reverse at market
+void ReverseByMarket(const SSnap &s)
+  {
+   bool wasBuy = (g_lastType == OP_BUY);
+   if((wasBuy && s.nSellStop != 1) || (!wasBuy && s.nBuyStop != 1))
+     {
+      DeleteAllPendings();
+      ResetChain();
+      return;
+     }
+   if(Cooling())
+      return;
+
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+
+   // pending is about to trigger by itself -> wait
+   if(wasBuy && bid <= s.pSellStop + _Point * 0.5)
+      return;
+   if(!wasBuy && ask >= s.pBuyStop - _Point * 0.5)
+      return;
+
+   string why;
+   if(!CanTradeNow(why))
+     {
+      CoolWhy(5000, why);
+      return;
+     }
+   double want = ReverseLotRecalc ? CalcLot() : g_chainLot;
+   double lot  = FitLot(want, 1);
+   if(lot <= 0.0)
+     {
+      CoolWhy(5000, "Margin/volume tidak cukup");
+      return;
+     }
+
+   int tk = wasBuy ? s.tSellStop : s.tBuyStop;
+   if(!DeleteOrder(tk))
+      return;
+
+   SSnap t;
+   Scan(t);
+   if(t.nPos > 0)
+      return; // pending triggered in the meantime
+
+   double d, sd, tr, tpd;
+   if(!GetDist(d, sd, tr, tpd))
+      return;
+   double minD = StopsDist();
+   bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+
+   if(wasBuy)
+     {
+      double sl = NormalizeDouble(MathMax(bid + sd, ask + minD), _Digits);
+      double tp = (tpd > 0.0) ? NormalizeDouble(bid - tpd, _Digits) : 0.0;
+      SendMarket(false, lot, sl, tp);
+     }
+   else
+     {
+      double sl = NormalizeDouble(MathMin(ask - sd, bid - minD), _Digits);
+      double tp = (tpd > 0.0) ? NormalizeDouble(ask + tpd, _Digits) : 0.0;
+      SendMarket(true, lot, sl, tp);
+     }
+  }
+
+void RunMode2(const SSnap &s)
+  {
+   ulong now = NowMs();
+   if(s.nPos > 1)
+     {
+      HandleExtras(s);
+      return;
+     }
+   if(s.nPos == 1)
+     {
+      if(s.pticket != g_curTicket || s.ptype != g_curType)
+        {
+         if(g_chain)
+            g_revCount++;
+         g_curTicket = s.pticket;
+         g_curType   = s.ptype;
+        }
+      g_chain     = true;
+      g_lastType  = s.ptype;
+      g_lastPosId = s.pticket;
+      g_chainLot  = s.pvol;
+      g_waitSince = 0;
+
+      bool doMod = ModDue();
+      g_reqSent = false;
+      FixInitialSL(s);
+      SSnap t = s;
+      if(!g_reqSent && doMod)
+         ManageTrail(s);
+      if(g_reqSent)
+         Scan(t); // position SL changed -> re-read before syncing the pending
+      SyncOpposite(t, doMod || g_reqSent);
+      if(g_reqSent)
+         g_lastModMs = now;
+      return;
+     }
+
+   // no position
+   int np = s.nBuyStop + s.nSellStop + s.nOther;
+   if(np == 0)
+     {
+      ResetChain();
+      if(Cooling())
+         return;
+      StartCycle();
+      return;
+     }
+   if(s.nBuyStop == 1 && s.nSellStop == 1 && s.nOther == 0)
+     {
+      ResetChain(); // fresh cycle waiting
+      return;
+     }
+   if(g_chain && np == 1 && s.nOther == 0)
+     {
+      int r = LastCloseResult();
+      if(r == -1)
+        {
+         // history not updated yet: retry for HistoryWaitMs before giving up (#7)
+         if(g_waitSince == 0)
+            g_waitSince = now;
+         if(now - g_waitSince < (ulong)MathMax(HistoryWaitMs, 0))
+            return;
+        }
+      else
+         if(r == 1)
+           {
+            if(SpreadCompensation)
+              {
+               ReverseByMarket(s);
+               return;
+              }
+            // no compensation: give the pending a short chance to trigger by itself
+            if(g_waitSince == 0)
+               g_waitSince = now;
+            if(now - g_waitSince < (ulong)MathMax(GraceMs, 0))
+               return;
+           }
+     }
+   // abnormal -> clean and restart
+   DeleteAllPendings();
+   ResetChain();
+  }
+
+//+------------------------------------------------------------------+
+//| Main logic                                                       |
+//+------------------------------------------------------------------+
+void DoLogic()
+  {
+   UpdateRisk();
+   SSnap s;
+   Scan(s);
+   g_floating = s.floating;
+   if(s.nPos <= 1)
+      g_extraSince = 0;
+
+   if(Mode == SS_MODE_1)
+      RunMode1(s);
+   else
+      RunMode2(s);
+  }
+
+void RunLogic()
+  {
+   if(g_inLogic)
+      return;
+   g_inLogic = true;
+   RefreshRates();
+   DoLogic();
+   g_inLogic = false;
+  }
+
+//+------------------------------------------------------------------+
+//| Panel (updated at most once per second - #14)                    |
+//+------------------------------------------------------------------+
+void MakeRect(const string n, const int x, const int y, const int w, const int h,
+              const color bg, const color border)
+  {
+   string name = PFX + n;
+   ObjectDelete(0, name);
+   if(!ObjectCreate(0, name, OBJ_RECTANGLE_LABEL, 0, 0, 0))
+      return;
+   ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, name, OBJPROP_XSIZE, w);
+   ObjectSetInteger(0, name, OBJPROP_YSIZE, h);
+   ObjectSetInteger(0, name, OBJPROP_BGCOLOR, bg);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, border);
+   ObjectSetInteger(0, name, OBJPROP_BORDER_TYPE, BORDER_FLAT);
+   ObjectSetInteger(0, name, OBJPROP_WIDTH, 1);
+   ObjectSetInteger(0, name, OBJPROP_BACK, false);
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+  }
+
+void MakeLbl(const string n, const int x, const int y, const string txt,
+             const color clr, const int fs, const string font)
+  {
+   string name = PFX + n;
+   ObjectDelete(0, name);
+   if(!ObjectCreate(0, name, OBJ_LABEL, 0, 0, 0))
+      return;
+   ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+   ObjectSetInteger(0, name, OBJPROP_ANCHOR, ANCHOR_LEFT_UPPER);
+   ObjectSetInteger(0, name, OBJPROP_XDISTANCE, x);
+   ObjectSetInteger(0, name, OBJPROP_YDISTANCE, y);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, clr);
+   ObjectSetInteger(0, name, OBJPROP_FONTSIZE, fs);
+   ObjectSetString(0, name, OBJPROP_FONT, font);
+   ObjectSetString(0, name, OBJPROP_TEXT, txt);
+   ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+  }
+
+void SetVal(const int idx, const string txt, const color clr)
+  {
+   string name = PFX + "v" + IntegerToString(idx);
+   ObjectSetString(0, name, OBJPROP_TEXT, txt);
+   ObjectSetInteger(0, name, OBJPROP_COLOR, clr);
+  }
+
+void CreatePanel()
+  {
+   int x = 10, y = 22, w = 340, h = 290;
+   MakeRect("bg", x, y, w, h, C'10,15,40', clrDeepSkyBlue);
+   MakeRect("hd", x, y, w, 26, C'255,140,0', C'255,140,0');
+   MakeLbl("title", x + 10, y + 4, "ScalperStar", clrWhite, 12, "Arial Black");
+   string names[12] = {"Mode", "Spread", "Status", "Lot", "Lot Mode", "Equity", "Balance",
+                       "Floating P/L", "Daily P/L", "Market", "Volatilitas", "Info"};
+   for(int i = 0; i < 12; i++)
+     {
+      int yy = y + 36 + i * 20;
+      MakeLbl("k" + IntegerToString(i), x + 10, yy, names[i] + ":", clrSilver, 9, "Arial");
+      MakeLbl("v" + IntegerToString(i), x + 100, yy, "-", clrWhite, 9, "Arial");
+     }
+  }
+
+void UpdatePanel()
+  {
+   if(!g_panelOn)
+      return;
+   ulong now = NowMs();
+   if(g_panelMs != 0 && now - g_panelMs < 1000)
+      return;
+   g_panelMs = now;
+
+   SSnap s;
+   Scan(s);
+
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   int    spPts  = (int)MathRound((ask - bid) / _Point);
+   double spPips = (g_pip > 0.0) ? (ask - bid) / g_pip : 0.0;
+
+   color sc = clrLime;
+   if(spPips <= 1.5)
+      sc = clrLime;
+   else
+      if(spPips <= 3.0)
+         sc = clrYellow;
+      else
+         sc = clrRed;
+
+   string stTxt = "IDLE";
+   color  stClr = clrSilver;
+   double lot   = 0.0;
+   int    np    = s.nBuyStop + s.nSellStop + s.nOther;
+
+   if(s.nPos >= 1)
+     {
+      lot = s.pvol;
+      if(s.ptype == OP_BUY)
+        {
+         g_state = SS_IN_BUY;
+         stTxt = "BUY";
+         stClr = clrLime;
+        }
+      else
+        {
+         g_state = SS_IN_SELL;
+         stTxt = "SELL";
+         stClr = clrTomato;
+        }
+     }
+   else
+      if(np > 0)
+        {
+         g_state = SS_PENDING;
+         stTxt = "PENDING";
+         stClr = clrYellow;
+         lot = (g_cycleLot > 0.0) ? g_cycleLot : CalcLot();
+        }
+      else
+        {
+         g_state = SS_IDLE;
+         lot = CalcLot();
+        }
+
+   color fc = clrWhite;
+   if(s.floating > 0.0)
+      fc = clrLime;
+   else
+      if(s.floating < 0.0)
+         fc = clrRed;
+   color dc = clrWhite;
+   if(g_dayPL > 0.0)
+      dc = clrLime;
+   else
+      if(g_dayPL < 0.0)
+         dc = clrRed;
+
+   string info = "OK";
+   color  ic   = clrLime;
+   string pw   = ParamWarn();
+   if(Cooling())
+     {
+      info = (g_failWhy == "") ? "Cooldown (request failed)" : "Cooldown: " + g_failWhy;
+      if(StringLen(info) > 40)
+         info = StringSubstr(info, 0, 40);
+      ic = clrOrange;
+     }
+   else
+      if(pw != "")
+        {
+         info = pw;
+         ic = clrYellow;
+        }
+
+   //--- v3.72: info kondisi market (hanya informasi, EA tetap jalan)
+   int    cHits = 0, cCnt = 0;
+   double cMax  = 0.0;
+   bool   volOK = MarketVolatile(cHits, cCnt, cMax);
+   string mkTxt;
+   color  mkClr;
+   if(volOK)
+     {
+      mkTxt = "MEMADAI untuk EA";
+      mkClr = clrLime;
+     }
+   else
+     {
+      mkTxt = "TIDAK MEMADAI - volatilitas rendah";
+      mkClr = clrOrange;
+     }
+   string tfTxt = EnumToString(CondTF);
+   StringReplace(tfTxt, "PERIOD_", "");
+   string volTxt = StringFormat("%d/%d candle %s >= %.0f pip (maks %.0f)",
+                                cHits, cCnt, tfTxt, CondMinBodyPips, cMax);
+   string cur = AccountInfoString(ACCOUNT_CURRENCY);
+
+   SetVal(0, (Mode == SS_MODE_1) ? "Mode 1" : "Mode 2", clrAqua);
+   SetVal(1, IntegerToString(spPts) + " pt / " + DoubleToString(spPips, 1) + " pip", sc);
+   SetVal(2, stTxt, stClr);
+   SetVal(3, DoubleToString(lot, 2), clrWhite);
+   SetVal(4, (LotMode == SS_FIXED_LOT) ? "FIXED_LOT" : "EQUITY_LOT", clrOrange);
+   SetVal(5, DoubleToString(AccountInfoDouble(ACCOUNT_EQUITY), 2) + " " + cur, clrWhite);
+   SetVal(6, DoubleToString(AccountInfoDouble(ACCOUNT_BALANCE), 2) + " " + cur, clrWhite);
+   SetVal(7, DoubleToString(s.floating, 2) + " " + cur, fc);
+   SetVal(8, DoubleToString(g_dayPL, 2) + " " + cur, dc);
+   SetVal(9, mkTxt, mkClr);
+   SetVal(10, volTxt, clrWhite);
+   SetVal(11, info, ic);
+   ChartRedraw(0);
+  }
+
+//+------------------------------------------------------------------+
+//| Events                                                           |
+//+------------------------------------------------------------------+
+int OnInit()
+  {
+   g_tester = IsTesting();
+
+   if(DistancePips <= 0.0 || SLPips <= 0.0 || TrailPips <= 0.0 || FixedLot <= 0.0 ||
+      TPPips < 0.0 || PointsPerPip < 0 ||
+      MinDistSpreadMult < 0.0 || MagicNumber < 0)
+     {
+      Print("ScalperStar: invalid input parameters");
+      return(INIT_PARAMETERS_INCORRECT);
+     }
+   if(!SymbolSelect(_Symbol, true))
+      Print("ScalperStar: warning - SymbolSelect failed for ", _Symbol);
+
+   if(PointsPerPip > 0)
+      g_pip = (double)PointsPerPip * _Point;
+   else
+     {
+      g_pip = (_Digits == 3 || _Digits == 5) ? 10.0 * _Point : _Point;
+      // v3.71: emas (XAU/GOLD) -> 1 pip = 0.10 USD (bukan 0.01), supaya 10 pip = 1.00 USD
+      string su = _Symbol;
+      StringToUpper(su);
+      if(StringFind(su, "XAU") >= 0 || StringFind(su, "GOLD") >= 0)
+         g_pip = 0.1;
+     }
+
+   Print(StringFormat("ScalperStar: %s digits=%d point=%s pip=%s stopsLevel=%d freezeLevel=%d minDist=%.1f pip",
+                      _Symbol, _Digits, DoubleToString(_Point, _Digits), DoubleToString(g_pip, _Digits),
+                      (int)MarketInfo(_Symbol, MODE_STOPLEVEL),
+                      (int)MarketInfo(_Symbol, MODE_FREEZELEVEL),
+                      StopsDist() / g_pip));
+   double d, sd, tr, tp;
+   GetDist(d, sd, tr, tp);
+   if(Mode == SS_MODE_2 && !SpreadCompensation)
+      Warn("Mode 2 with SpreadCompensation=false: no market-order gap closing, a reversal can be missed");
+   if(PendingExpiryMin <= 0)
+      Warn("PendingExpiryMin=0: pending orders are GTC and can survive the weekend");
+
+   g_panelOn = !(g_tester && !IsVisualMode());
+   if(g_panelOn)
+      CreatePanel();
+   EventSetMillisecondTimer(100); // pengganti OnTradeTransaction (reaksi cepat)
+   UpdatePanel();
+   return(INIT_SUCCEEDED);
+  }
+
+void OnDeinit(const int reason)
+  {
+   EventKillTimer();
+   ObjectsDeleteAll(0, PFX);
+   ChartRedraw(0);
+  }
+
+void OnTick()
+  {
+   RunLogic();
+   UpdatePanel();
+  }
+
+void OnTimer()
+  {
+   RunLogic();
+   UpdatePanel();
+  }
+//+------------------------------------------------------------------+
