@@ -1,44 +1,145 @@
-EA SCALPERSTAR (YanaMiku v3.10)
-Penjelasan Parameter
+1. STRATEGI
 
-MODE TRADING
-- TradingMode : MODE_1 = 1 posisi + hapus pending lawan arah | MODE_2 = 1 posisi + pending reversal dinamis (hedging)
+Mode
+Menentukan sistem strategi EA.
+- 1 = OCO Breakout: memasang Buy Stop dan Sell Stop. Pending order yang tidak diperlukan akan dibersihkan setelah salah satu posisi terpicu.
+- 2 = Reversal Chain: menggunakan pending order untuk membuka posisi berlawanan ketika terjadi pembalikan arah. EA berusaha mempertahankan posisi terbaru dan melanjutkan siklus reversal.
 
-LOT & ORDER
-- FixedLot : Ukuran lot tetap (auto sesuaikan min/max/step broker)
-- MagicNumber : ID unik EA (hanya kelola order miliknya sendiri)
-- MaxSlippagePoints : Toleransi slippage (dalam poin) saat eksekusi
+DistancePips
+Jarak pemasangan pending order dari harga Bid/Ask dalam pip.
+Semakin besar nilainya, semakin jauh pending order dari harga saat ini.
+Contoh: 10 pip berarti pending order ditempatkan sejauh 10 pip dari harga acuan.
 
-JARAK & SL (dalam Pip)
-- InitialDistancePips : Jarak awal BuyStop/SellStop dari harga
-- InitialSLPips : Jarak Stop Loss dari harga entry
-- TrailingStartPips : Profit minimal sebelum trailing SL aktif
-- TrailingDistancePips : Jarak SL dari harga saat trailing aktif
-- TrailingStepPips : Minimal pergerakan sebelum SL di-update lagi
-- DynamicPendingDistancePips : Jarak pending reversal (MODE_2)
-- MinimumOppositeOffsetPips : Offset tambahan pending reversal (MODE_2)
+SLPips
+Jarak Stop Loss dari harga pembukaan posisi dalam pip.
+Jika harga bergerak berlawanan hingga mencapai SL, posisi akan ditutup.
 
-SPREAD
-- FixedSpreadPips : Asumsi spread tetap utk hitung jarak pending (MODE_2)
-- MaxSpreadPips : Batas maksimal spread utk entry (0 = nonaktif)
+TrailPips
+Jarak trailing stop dalam pip.
+Menentukan jarak SL mengikuti pergerakan harga yang menguntungkan. Tujuannya mengunci keuntungan ketika harga bergerak sesuai arah posisi.
 
-SESI TRADING
-- UseTradingSession : true/false aktifkan filter jam trading
-- StartHour : Jam mulai trading (0-23)
-- EndHour : Jam selesai trading (mendukung lintas tengah malam)
+TPPips
+Jarak Take Profit dalam pip.
+Nilai 0 berarti posisi tidak menggunakan Take Profit.
 
-NOTIFIKASI TELEGRAM
-- EnableTelegramNotification : true/false aktifkan notif Telegram
-- TelegramBotToken : Token bot dari @BotFather
-- TelegramChatID : ID chat tujuan notifikasi
+PointsPerPip
+Menentukan jumlah point yang dianggap sebagai 1 pip.
+Nilai 0 berarti EA menghitung secara otomatis.
+Untuk XAUUSD atau indeks, nilai ini perlu diperiksa dan diisi manual jika perhitungan otomatis tidak sesuai dengan broker.
 
-CARA KERJA SINGKAT
-1. IDLE -> pasang BuyStop + SellStop (jarak = InitialDistancePips)
-2. TRIGGER -> masuk BUY_ACTIVE / SELL_ACTIVE
-   - MODE_1 : hapus pending lawan arah
-   - MODE_2 : geser pending reversal dinamis
-3. TRAILING -> aktif setelah profit >= TrailingStartPips
-4. HEDGE -> jika 2 arah terbuka bersamaan -> Close All + Reset
+SpreadCompensation
+Mengaktifkan atau menonaktifkan kompensasi spread pada Mode 2.
+- true = EA dapat menggunakan market order untuk menutup celah ketika pending order tidak terpicu saat reversal.
+- false = EA tidak menggunakan market order untuk kompensasi. Reversal dapat terlewat jika pending order tidak terpicu.
 
-CATATAN
-Whitelist URL Telegram di Tools > Options > Expert Advisors jika ingin pakai notifikasi.
+Slippage
+Batas toleransi perbedaan harga eksekusi dalam point.
+Jika harga berubah saat order dikirim, EA menggunakan nilai ini sebagai toleransi slippage.
+
+
+2. LOT & MARGIN
+
+LotMode
+Menentukan metode perhitungan lot.
+- 0 = Fixed Lot: menggunakan lot dasar yang ditentukan pada FixedLot.
+- 1 = Equity Lot: ukuran lot meningkat berdasarkan pertumbuhan equity akun.
+
+FixedLot
+Ukuran lot dasar yang digunakan EA.
+Pada mode Fixed Lot, nilai ini menjadi lot utama.
+Pada mode Equity Lot, nilai ini menjadi lot awal sebelum kenaikan berdasarkan equity.
+
+EquityPerLot
+Besaran equity yang menjadi dasar kenaikan lot pada mode Equity Lot.
+Setiap kenaikan equity sebesar nilai ini dapat meningkatkan lot sesuai LotStep.
+Perhitungan menggunakan equity akun, bukan balance.
+
+LotStep
+Besaran kenaikan lot setiap kali equity mencapai kelipatan berikutnya dari EquityPerLot.
+Contoh: FixedLot 0.01 dan LotStep 0.01 berarti lot bertambah 0.01 pada setiap tingkat kenaikan equity.
+
+MaxLot
+Batas maksimum lot yang diizinkan EA.
+Lot hasil perhitungan tidak akan melebihi batas ini.
+
+ReverseLotRecalc
+Menentukan apakah lot dihitung ulang pada setiap reversal di Mode 2.
+- true = lot dihitung kembali berdasarkan kondisi equity saat reversal.
+- false = EA tidak menghitung ulang lot pada setiap reversal.
+
+MagicNumber
+Nomor identitas khusus untuk order dan posisi yang dikelola EA.
+Digunakan untuk membedakan transaksi EA dari transaksi manual atau EA lain.
+Sebaiknya gunakan Magic Number berbeda untuk setiap EA yang berjalan pada simbol dan akun yang sama.
+
+
+3. EKSEKUSI AMAN
+
+StopsBufferPoints
+Tambahan jarak dalam point di atas batas minimum Stop Level dan Freeze Level broker.
+Digunakan untuk membantu menghindari penolakan order atau modifikasi karena jarak terlalu dekat dengan harga pasar.
+
+MinDistSpreadMult
+Pengali spread untuk menentukan jarak minimum pending order.
+Jarak minimum dihitung berdasarkan nilai terbesar antara batas minimum broker dan spread dikalikan parameter ini.
+Contoh: nilai 3 berarti jarak pending minimum menggunakan 3 kali spread jika hasilnya lebih besar daripada batas minimum broker.
+
+CooldownMs
+Jeda dasar setelah request trading gagal, dalam milidetik.
+Contoh: 2000 berarti 2 detik.
+Digunakan untuk mengurangi pengiriman request berulang terlalu cepat setelah terjadi kegagalan.
+
+ModifyIntervalMs
+Jeda minimum antar modifikasi trailing stop atau pending order, dalam milidetik.
+Contoh: 300 berarti EA memberi jeda minimal 0.3 detik antar modifikasi.
+
+TrailStepPoints
+Langkah minimum perubahan trailing stop dalam point.
+Menentukan seberapa jauh harga harus bergerak sebelum EA memperbarui trailing stop.
+Nilai lebih besar dapat mengurangi frekuensi modifikasi.
+
+GraceMs
+Waktu tunggu sebelum EA membersihkan posisi tambahan ketika terdeteksi lebih dari satu posisi, dalam milidetik.
+Memberikan kesempatan agar posisi lama dapat tertutup oleh SL sebelum EA melakukan pembersihan.
+Contoh: 1500 berarti menunggu 1.5 detik.
+
+HistoryWaitMs
+Waktu tunggu agar data transaksi atau deal terbaru diperbarui di history, dalam milidetik.
+Digunakan sebelum EA mengambil keputusan lanjutan yang membutuhkan informasi transaksi tersebut.
+Contoh: 3000 berarti menunggu hingga 3 detik.
+
+PendingExpiryMin
+Masa berlaku pending order dalam menit.
+Contoh: 60 berarti pending order berlaku selama 60 menit.
+Nilai 0 berarti GTC (Good Till Cancelled), yaitu pending order tetap berlaku sampai dibatalkan atau dihapus.
+EA dapat menggunakan waktu minimum yang lebih besar dari nilai input jika broker tidak menerima expiry yang terlalu pendek.
+
+
+4. INFO KONDISI MARKET
+
+CondTF
+Timeframe candle yang digunakan untuk mengukur kondisi market.
+Contoh: PERIOD_M1 berarti menggunakan candle timeframe 1 menit.
+
+CondMinBodyPips
+Ukuran minimum body candle dalam pip agar candle dihitung memenuhi kondisi.
+Body candle dihitung dari selisih absolut antara harga Open dan Close.
+Contoh: 70 berarti body candle minimal 70 pip.
+
+CondCandles
+Jumlah candle terakhir yang diperiksa untuk mengukur kondisi market.
+Termasuk candle yang sedang berjalan.
+Contoh: 5 berarti EA memeriksa 5 candle terakhir.
+
+CondMinHits
+Jumlah minimum candle yang harus memenuhi CondMinBodyPips agar kondisi market dinyatakan memenuhi kriteria.
+Contoh: 2 berarti minimal 2 candle dari jumlah candle yang diperiksa harus memiliki body sebesar atau lebih besar dari batas minimum.
+
+
+CATATAN PENTING
+
+1. Mode 1 adalah OCO Breakout, sedangkan Mode 2 adalah Reversal Chain.
+2. Parameter CondTF, CondMinBodyPips, CondCandles, dan CondMinHits hanya untuk informasi kondisi market pada panel. Parameter tersebut tidak memengaruhi keputusan trading EA.
+3. Satuan pip dan point berbeda. Periksa PointsPerPip agar jarak SL, TP, trailing, dan pending order sesuai dengan digit broker.
+4. Lot berbasis equity bukan berarti risiko selalu tetap. Risiko aktual tetap dipengaruhi oleh jarak SL, ukuran lot, leverage, spread, dan kondisi market.
+5. Penggunaan pending order, trailing stop, atau reversal tidak menjamin profit maupun mencegah kerugian.
